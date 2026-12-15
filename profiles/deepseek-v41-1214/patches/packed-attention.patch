@@ -1,0 +1,22 @@
+--- a/vllm/models/deepseek_v41/attention_ops.py
++++ b/vllm/models/deepseek_v41/attention_ops.py
+@@ -1236,6 +1236,11 @@
+             window_ring,
+             window_values,
+         )
++    # Larger packed-prefill batches amortize gathers and batched GEMM launches.
++    # Keep the selected-row decode path and explicitly sized callers unchanged.
++    packed_prefill = packed is not None and q.shape[0] > 8
++    if packed_prefill and tokens_per_pass == 64:
++        tokens_per_pass = 256
+     result = torch.empty_like(q)
+     for first in range(0, q.shape[0], tokens_per_pass):
+         last = min(first + tokens_per_pass, q.shape[0])
+@@ -1263,6 +1268,7 @@
+                 TOPK=count,
+                 RING=WINDOW_RING,
+                 SELECTED=decode,
++                num_warps=1 if packed_prefill else 4,
+             )
+         elif ring:
+             _gather_attention_ring[(n, width)](

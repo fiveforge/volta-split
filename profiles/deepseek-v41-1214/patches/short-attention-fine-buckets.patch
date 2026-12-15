@@ -1,0 +1,145 @@
+--- a/vllm/models/deepseek_v41/index_topk.py
++++ b/vllm/models/deepseek_v41/index_topk.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Dynamic-length top-k for the V4.1 indexer (fp16 scores, ascending output)."""
++
++import os
+ 
+ import os
+ 
+@@ -99,28 +101,47 @@
+     return out
+ 
+ 
++_COMPACT_INDEX_SHAPES = frozenset(os.environ.get("VLLM_V41_SHORT_ATTN_SHAPES", "").split(","))
++
++
+ @triton.jit
+-def _all_index_positions(out, positions, valid, width, RATIO: tl.constexpr, K: tl.constexpr):
++def _all_index_positions(out, positions, valid, width, RATIO: tl.constexpr, K: tl.constexpr, BLOCK: tl.constexpr):
+     row = tl.program_id(0)
+     pos = tl.load(positions + row).to(tl.int32)
+     n = tl.minimum((pos + 1) // RATIO, width)
+     n = tl.where(tl.load(valid + row) != 0, n, 0)
+-    col = tl.arange(0, K)
+-    tl.store(out + row * K + col, tl.where(col < n, col, -1))
+-
+-
+-def short_graph_index_positions(positions, valid, width, ratio, top_k=512):
++    col = tl.arange(0, BLOCK)
++    tl.store(out + row * K + col, tl.where(col < n, col, -1), col < K)
++
++
++def short_graph_index_positions(positions, valid, width, ratio, top_k=512, *, hot_rows=0):
+     """Return all live positions when the captured context fits the budget."""
+     if not is_forward_context_available():
+         return None
+-    descriptor = get_forward_context().batch_descriptor
++    context = get_forward_context()
++    descriptor = context.batch_descriptor
+     bucket = descriptor.attention_context_bucket if descriptor is not None else None
+     if bucket is None or not 0 < bucket <= ratio * top_k:
+         return None
++    live_width = max(1, bucket // ratio)
++    if (
++        positions.numel() == 6
++        and hot_rows >= live_width
++        and f"{ratio}:{bucket}" in _COMPACT_INDEX_SHAPES
++    ):
++        # The active context starts at zero and the complete prefix is in the ring.
++        top_k = min(top_k, live_width)
++    # Index source layers with the same geometry read the same prefix.
++    memo = context.additional_kwargs.setdefault("v41_short_index_positions", {})
++    key = (positions, valid, width, ratio, top_k)
++    if key in memo:
++        return memo[key]
+     out = torch.empty((positions.numel(), top_k), dtype=torch.int32, device=positions.device)
+     _all_index_positions[(positions.numel(),)](
+-        out, positions, valid, width, RATIO=ratio, K=top_k, num_warps=4,
+-    )
++        out, positions, valid, width, RATIO=ratio, K=top_k,
++        BLOCK=triton.next_power_of_2(top_k), num_warps=4,
++    )
++    memo[key] = out
+     return out
+ 
+ 
+--- a/vllm/models/deepseek_v41/model.py
++++ b/vllm/models/deepseek_v41/model.py
+@@ -346,10 +346,21 @@
+     ):
+         if _SHORT_INDEX_GRAPH and store is not None and 0 < x.shape[0] <= 6:
+             selected = short_graph_index_positions(
+-                positions, valid_tokens, store.index[source].shape[0], ratio
++                positions,
++                valid_tokens,
++                store.index[source].shape[0],
++                ratio,
++                hot_rows=store.hot_rows[source],
+             )
+             if selected is not None:
+                 logger.info_once("V4.1 short index graph selector captured.", scope="process")
++                if selected.shape[1] < 512:
++                    logger.info_once(
++                        "V4.1 six-row packed attention captured (ratio=%d, compact index width=%d).",
++                        ratio,
++                        selected.shape[1],
++                        scope="process",
++                    )
+                 return selected
+         query = self.wq_b(qr).view(x.shape[0], self.heads, 128)
+         query = attention_qdq(apply_rope(query, positions, table), fp4=True, group=32)
+@@ -695,7 +706,11 @@
+                         store,
+                         self.source,
+                     )
+-                    if store is not None and tokens <= 8:
++                    if (
++                        store is not None
++                        and tokens <= 8
++                        and self.shared.topk.shape[1] == 512
++                    ):
+                         store.fill_selected(self.source, self.shared.topk, positions)
+                 if store is not None:
+                     arguments.update(
+--- a/vllm/models/deepseek_v41/attention_ops.py
++++ b/vllm/models/deepseek_v41/attention_ops.py
+@@ -1148,7 +1148,7 @@
+     tl.store(probs + row * WIDTH + col, p.to(tl.float16), mask=inside)
+ 
+ 
+-def _attend_fused(q, keys, unused, scale, attn_sink, output, scores):
++def _attend_fused(q, keys, unused, scale, attn_sink, output, scores, *, reduction_width=0):
+     """attend_gathered_keys for gathers that already zero unused keys."""
+     n, heads, width = scores.shape
+     torch.bmm(q, keys.transpose(1, 2), out=scores, out_dtype=torch.float32)
+@@ -1161,7 +1161,7 @@
+         scale,
+         HEADS=heads,
+         WIDTH=width,
+-        BLOCK=triton.next_power_of_2(width),
++        BLOCK=triton.next_power_of_2(max(width, reduction_width)),
+         num_warps=4,
+     )
+     torch.bmm(probs, keys, out=output)
+@@ -1249,7 +1249,9 @@
+         unused = torch.empty(n, width, dtype=torch.bool, device=q.device)
+         if packed is not None:
+             store, source = packed
+-            decode = q.shape[0] <= 8
++            # A compact top-k tensor represents a short decode graph whose
++            # complete compressed prefix fits in the hot ring.
++            decode = q.shape[0] <= 8 and count == 512
+             _gather_attention_packed[(n, width)](
+                 window_ring,
+                 window_values,
+@@ -1319,6 +1321,7 @@
+                 attn_sink,
+                 result[first:last],
+                 scores,
++                reduction_width=window + 512 if packed is not None and count < 512 else 0,
+             )
+             continue
+         # attend_gathered_keys expects zeros in the unused slots, which this

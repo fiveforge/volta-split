@@ -1,0 +1,14 @@
+--- a/benchmarks/deepseek_v41/v41prefmoe/csrc/prefill_iq.cu
++++ b/benchmarks/deepseek_v41/v41prefmoe/csrc/prefill_iq.cu
+@@ -136,7 +136,10 @@
+   if constexpr (shared > 48 * 1024)
+     C10_CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
+   const bool persistent = grid != 0;
+-  const int blocks = persistent ? grid : capacity * ((n + BN - 1) / BN);
++  // The shared plan is sized for BM=32. For this tile shape, the maximum
++  // sum of ceil(rows_per_expert / BM) is bounded by routes / BM + experts.
++  const int member_bound = routes / BM + experts;
++  const int blocks = persistent ? grid : member_bound * ((n + BN - 1) / BN);
+   fn<<<blocks, Kernel::WARP_CNT * 32, shared, stream>>>(p, ep, count, tasks, n, k, persistent);
+   C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }

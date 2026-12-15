@@ -1,0 +1,176 @@
+--- a/vllm/model_executor/layers/quantization/gguf_shared_prefill.py
++++ b/vllm/model_executor/layers/quantization/gguf_shared_prefill.py
+@@ -2,8 +2,9 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Bounded V4.1 Tensor Core prefill over shared original GGUF experts.
+ 
+-There is one reusable gate/up and down canonical workspace, never a persistent
+-FP16 expert bank. Cold rows are read from the single mapped original pool;
++The default uses reusable gate/up and down canonical workspaces. The all-hot
++14-layer first stage can keep exact canonical packs in its excess VRAM. Cold
++rows are read from the single mapped original pool;
+ hot rows come from the rank's raw GPU carriers. Preparation and GEMMs use the
+ model stream, so every rank finishes all cold reads before its next decode
+ request. The coordinator's four-request barrier is also the read fence.
+@@ -274,28 +275,7 @@
+             key: torch.empty(size, dtype=torch.uint8, device=cache.device)
+             for key, size in maximum.items()
+         }
+-        self.tables = []
+-        sequence = torch.arange(
+-            self.tile_experts, device=cache.device, dtype=torch.int64
+-        )
+-        for info in self.info:
+-            tables = {}
+-            for key, k, n in (
+-                ("gu", info["hidden"], 2 * info["rows"]),
+-                ("dn", info["dn_k"], info["dn_n"]),
+-            ):
+-                fmt = info[key]
+-                weight, stats = self.bank(key, fmt)
+-                pair = []
+-                for base, stride, ld in ((weight, fmt[3], 32 * k), (stats, fmt[4], n)):
+-                    table = torch.empty(
+-                        self.tile_experts, 2, dtype=torch.int64, device=cache.device
+-                    )
+-                    table[:, 0] = base.data_ptr() + sequence * stride
+-                    table[:, 1] = ld
+-                    pair.append(table.view(torch.uint8).flatten())
+-                tables[key] = pair
+-            self.tables.append(tables)
++        self.tables = [self._make_tables(info, self.storage) for info in self.info]
+         self.error = torch.zeros(1, dtype=torch.int32, device=cache.device)
+         self.hot_ids = torch.empty(
+             self.tile_experts, dtype=torch.int32, device=cache.device
+@@ -326,6 +306,67 @@
+         self.rows_mode = DOWN_ROWS
+         if self.rows_mode:
+             self._init_rows()
++        self.resident_tiles = {}
++        self.resident_layers = set()
++        if self.all_resident and cache.layers == list(range(14)):
++            self._warm_resident_tiles()
++
++    def _make_tables(self, info, storage):
++        tables = {}
++        sequence = torch.arange(
++            self.tile_experts, device=self.cache.device, dtype=torch.int64
++        )
++        for key, k, n in (
++            ("gu", info["hidden"], 2 * info["rows"]),
++            ("dn", info["dn_k"], info["dn_n"]),
++        ):
++            fmt = info[key]
++            weights, stats = self.bank(key, fmt, storage)
++            pair = []
++            for base, stride, ld in ((weights, fmt[3], 32 * k), (stats, fmt[4], n)):
++                table = torch.empty(
++                    self.tile_experts, 2, dtype=torch.int64, device=self.cache.device
++                )
++                table[:, 0] = base.data_ptr() + sequence * stride
++                table[:, 1] = ld
++                pair.append(table.view(torch.uint8).flatten())
++            tables[key] = pair
++        return tables
++
++    def _warm_resident_tiles(self):
++        # At construction routed is all ones and every original slot is pinned.
++        # Use the same transcoder and per-tile layout as the streaming path.
++        budget = 13 * 2**30
++        for layer, spec in enumerate(self.cache.specs):
++            info = self.info[layer]
++            tiles = tiles_for_layer(layer, spec, self.tile_experts)
++            tile_bytes = self.tile_experts * sum(
++                sum(info[key][3:]) for key in ("gu", "dn")
++            )
++            layer_bytes = len(tiles) * tile_bytes
++            if layer_bytes > budget:
++                continue
++            budget -= layer_bytes
++            for _, first, count in tiles:
++                storage = {
++                    key: torch.empty(
++                        self.tile_experts * sum(info[key][3:]),
++                        dtype=torch.uint8,
++                        device=self.cache.device,
++                    )
++                    for key in ("gu", "dn")
++                }
++                self.prepare(layer, first, count, storage=storage)
++                self.resident_tiles[layer, first] = (
++                    self._make_tables(info, storage), storage
++                )
++            self.resident_layers.add(layer)
++        torch.cuda.current_stream(self.cache.device).synchronize()
++        print(
++            f"V4.1 prefill: pretranscoded {len(self.resident_tiles)} all-hot expert "
++            f"tiles using {self.storage_bytes() / 2**30:.2f} GiB including scratch",
++            flush=True,
++        )
+ 
+     def _init_rows(self):
+         """Two parity banks of full-width h rows, mapped on all four ranks."""
+@@ -710,21 +751,25 @@
+             flush=True,
+         )
+ 
+-    def bank(self, key, fmt):
++    def bank(self, key, fmt, storage):
+         size = self.tile_experts * fmt[3]
+         return (
+-            self.storage[key][:size],
+-            self.storage[key][size : size + self.tile_experts * fmt[4]],
++            storage[key][:size],
++            storage[key][size : size + self.tile_experts * fmt[4]],
+         )
+ 
+     def storage_bytes(self):
+-        return sum(t.numel() for t in self.storage.values())
++        return sum(t.numel() for t in self.storage.values()) + sum(
++            t.numel() for _, storage in self.resident_tiles.values() for t in storage.values()
++        )
+ 
+     def wait_decode(self):
+         if self.used:
+             torch.cuda.current_stream(self.cache.device).wait_event(self.done)
+ 
+-    def prepare(self, layer, first, count, buffer=None):
++    def prepare(self, layer, first, count, buffer=None, *, storage=None):
++        if storage is None:
++            storage = self.storage
+         cache, runtime = self.cache, self.cache.runtime
+         spec, info = cache.specs[layer], self.info[layer]
+         self.wait_decode()  # Also fences reuse of the single canonical workspace.
+@@ -782,7 +827,7 @@
+             ),
+         ):
+             fmt = info[key]
+-            weights, stats = self.bank(key, fmt)
++            weights, stats = self.bank(key, fmt, storage)
+             passes = [(True, self.hot_ids, self.hot_count, hot_sources)]
+             if not self.all_resident:  # else the cold count is always zero
+                 passes.append((False, self.cold_ids, self.cold_count, cold_sources))
+@@ -891,8 +936,9 @@
+         host_offsets = [o.tolist() for _, _, o, *_ in routes] if _EXACT_GEMM else None
+         tune = self.tuned_passes < _TUNE_PASSES
+         ring = self.dma and self.ring
+-        self.routed = torch.zeros(spec.experts, dtype=torch.int8, device=x.device)
+-        self.routed.index_fill_(0, ids.reshape(-1).long(), 1)
++        if layer not in self.resident_layers:
++            self.routed = torch.zeros(spec.experts, dtype=torch.int8, device=x.device)
++            self.routed.index_fill_(0, ids.reshape(-1).long(), 1)
+         if ring:
+             if layer == 0 or self.host_table is None:
+                 self._ring_start(short=x.shape[0] <= _ROUTED_MAX)
+@@ -922,7 +968,10 @@
+                         layer + 1, 0, min(self.tile_experts, nxt.experts), 1 - buffer
+                     )
+             self._mark(layer, "tile0")
+-            self.prepare(layer, expert_first, expert_count, buffer)
++            if layer in self.resident_layers:
++                tables, _ = self.resident_tiles[layer, expert_first]
++            else:
++                self.prepare(layer, expert_first, expert_count, buffer)
+             self._mark(layer, "prepared")
+             for group, (first, last, offsets, order, rows, top_k, inverse) in enumerate(
+                 routes

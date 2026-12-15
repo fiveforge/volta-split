@@ -1,0 +1,166 @@
+--- a/vllm/models/deepseek_v41/model.py
++++ b/vllm/models/deepseek_v41/model.py
+@@ -7,6 +7,7 @@
+ one request and at most 16K total tokens, with prefix caching disabled.
+ """
+ 
++import os
+ from collections.abc import Callable, Iterable
+ from typing import Any
+ 
+@@ -236,8 +237,9 @@
+             torch.empty(4, config.hidden_size, dtype=torch.float32), requires_grad=False
+         )
+ 
+-    def forward(self, x, io, valid_tokens):
+-        embedding = io.runtime.lookup(self.channel, x.shape[0])
++    def forward(self, x, io, valid_tokens, embedding=None):
++        if embedding is None:
++            embedding = io.runtime.lookup(self.channel, x.shape[0])
+         projected = tensor_model_parallel_all_gather(self.wkv(embedding), dim=-1)
+         return apply_engram_gate(
+             x, projected, self.q_weight, self.k_weight, valid_tokens, inplace=True
+@@ -494,7 +496,9 @@
+ _WINDOW_RINGS = envs.VLLM_V41_WINDOW_RING == "1"
+ # Reference for the PP2 bit-identity check (M1): one stage takes the pipeline
+ # boundary branch before this target layer. 0: off.
+-_PP_BOUNDARY_SIM = int(envs.VLLM_V41_PP_BOUNDARY_SIM or 0)
++_PP14 = True  # Selected only in this isolated PP14 experiment.
++# Preserve the production 19 -> 20 HC operation order and packed anchor.
++_PP_BOUNDARY_SIM = 20 if _PP14 else int(envs.VLLM_V41_PP_BOUNDARY_SIM or 0)
+ 
+ 
+ class V41Attention(nn.Module):
+@@ -847,6 +851,17 @@
+ 
+     pp = get_pp_group()
+     layers = config.num_hidden_layers
++    if _PP14:
++        if (
++            pp.world_size != 2
++            or layers != 40
++            or not (_PACKED_KV and _WINDOW_RINGS and _HC_FUSED)
++            or tuple(config.engram_layer_ids) != (1, 14)
++            or tuple(config.kv_source_layer_ids) != (2, 8, 14, 20)
++            or tuple(config.index_source_layer_ids) != (2, 8, 14, 20, 24, 28, 32, 36)
++        ):
++            raise ValueError("Experimental cut 14 requires the V4.1 PP2 packed target")
++        return get_pp_indices(layers, pp.rank_in_group, 2, partition="14,26")
+     for rank in range(1, pp.world_size):
+         split = get_pp_indices(layers, rank, pp.world_size)[0]
+         problem = pp_split_problem(config, split)
+@@ -1037,8 +1052,13 @@
+             hidden, pre = intermediate_tensors["hidden"], intermediate_tensors["pre"]
+         auxiliary: Any = []
+         if _HC_FUSED:
++            engram14 = (
++                intermediate_tensors["engram14"]
++                if _PP14 and self.start_layer == 14
++                else None
++            )
+             result = self._forward_fused(
+-                hidden, positions, pre, metadata, valid, auxiliary
++                hidden, positions, pre, metadata, valid, auxiliary, engram14
+             )
+             _join_expert_writebacks()
+         else:
+@@ -1047,6 +1067,12 @@
+             )
+             _join_expert_writebacks()
+         if isinstance(result, IntermediateTensors):
++            if _PP14 and self.end_layer == 14:
++                # Consume the second channel ONCE on all four local reader ranks.
++                result.tensors["engram14"] = (
++                    self.engram_io.runtime.lookup(1, tokens) if metadata is not None
++                    else hidden.new_zeros((tokens, 6144), dtype=torch.float16)
++                )
+             return result
+         return (result, auxiliary) if auxiliary else result
+ 
+@@ -1092,7 +1118,9 @@
+                     return handed
+         return collapse_hc(hidden, pre, self.norm.weight)
+ 
+-    def _forward_fused(self, hidden, positions, pre, metadata, valid, auxiliary):
++    def _forward_fused(
++        self, hidden, positions, pre, metadata, valid, auxiliary, engram14=None
++    ):
+         # Each sublayer boundary is one fused transition (in-place expand, the
+         # next sublayer's mixes, delayed collapse). A boundary falls back to the
+         # reference mixes/collapse when Engram rewrites the residual, and at a
+@@ -1107,7 +1135,10 @@
+             layer = layers[i]
+             _tmark("engram", hidden.shape[0])
+             if layer.engram is not None and metadata is not None:
+-                hidden = layer.engram(hidden, self.engram_io, valid)
++                if _PP14 and i == 14:
++                    hidden = layer.engram(hidden, None, valid, embedding=engram14)
++                else:
++                    hidden = layer.engram(hidden, self.engram_io, valid)
+                 state = None
+             _tmark("hc_pre", hidden.shape[0])
+             if i in self.aux_hidden_state_layers:
+@@ -1233,18 +1264,19 @@
+ 
+     def commit(self, accepted_counts):
+         """Sampled-count commit (the runner, after sampling)."""
+-        if self.start_layer != 0:
+-            return  # later PP stages hold no committed state
++        if self.start_layer != 0 and not (_PP14 and self.start_layer == 14):
++            return
+         if self.stage_commit is not None and not self.stage_commit.take_sampled():
+             return  # this stage already committed the forward (a prefill)
+         self._commit(accepted_counts)
+ 
+     def _commit(self, accepted_counts):
+-        assert self.hash_state is not None
+         selected = torch.where(
+             self.pending_prefill, self.pending_length, accepted_counts.to(torch.int64)
+         )
+-        self.hash_state.commit(selected)
++        if self.start_layer == 0:
++            assert self.hash_state is not None
++            self.hash_state.commit(selected)
+         for state in self._ratio2_states():
+             state.commit(selected)
+ 
+@@ -1299,6 +1331,9 @@
+                     "%d hot rows (stage layers %d-%d)",
+                     cached, copied, self.start_layer, self.end_layer,
+                 )
++        if not (_PP14 and self.start_layer == 14) and self.start_layer != 0:
++            return
++        self._restore_local_compressors(cached)
+         if self.start_layer != 0:
+             return
+         assert self.hash_state is not None
+@@ -1312,6 +1347,8 @@
+         self.hash_state.history[:3].copy_(mapped)
+         self.hash_state.history[3] = cached
+         self.hash_state.metadata[2] = 0
++
++    def _restore_local_compressors(self, cached):
+         for state in self._ratio2_states():
+             # Even positions start a new pair: the partial row is unused.
+             state.partial.zero_()
+@@ -1423,7 +1460,7 @@
+         # collapse weights of the last stage-1 FFN (``pre``), whatever the
+         # model dtype: FP16 cannot carry the residual range (see forward).
+         del dtype
+-        return IntermediateTensors(
++        result = IntermediateTensors(
+             {
+                 "hidden": torch.zeros(
+                     (batch_size, 4, self.config.hidden_size),
+@@ -1433,6 +1470,11 @@
+                 "pre": torch.zeros((batch_size, 4), dtype=torch.float32, device=device),
+             }
+         )
++        if _PP14:
++            result.tensors["engram14"] = torch.zeros(
++                (batch_size, 6144), dtype=torch.float16, device=device
++            )
++        return result
+ 
+     def compute_logits(self, hidden_states):
+         return self.logits_processor(self.lm_head, hidden_states)

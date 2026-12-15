@@ -1,0 +1,38 @@
+--- a/benchmarks/deepseek_v41/v41idx/v41idx.cu
++++ b/benchmarks/deepseek_v41/v41idx/v41idx.cu
+@@ -24,7 +24,7 @@
+ //     live prefix only;
+ //   - q (FP32) and w are staged once per CTA; each 64-key block is decoded
+ //     once into shared memory as fp16 (exactly the reference's rounded key);
+-//   - each thread owns one token x H heads x 4 keys (4 * H accumulators) and
++//   - each thread owns one token x H heads x 2 keys (2 * H accumulators) and
+ //     reads operands with 128-bit (q) / 64-bit (k) shared loads.
+ // Every (row, key) dot product is still the same fmaf chain in the same order
+ // on the same operand values, and the epilogue is the reference's, so the
+@@ -50,14 +50,14 @@
+ namespace v41idx {
+ 
+ constexpr int KB = 64;      // keys per block
+-constexpr int KL = 16;      // key lanes per token (threads per token)
+-constexpr int KJ = KB / KL; // keys per thread (4): kl, kl + 16, kl + 32, kl + 48
++constexpr int KL = 32;      // one warp of key lanes per token
++constexpr int KJ = KB / KL; // keys per thread (2): kl, kl + 32
+ constexpr int QS = 132;     // q row stride in floats (528 B: 16-B aligned)
+ constexpr int KS = 132;     // key row stride in halves (264 B: 8-B aligned; 16
+                             // consecutive rows start on banks 0, 2, .., 30)
+ constexpr int KEY_BYTES = 68;
+ constexpr int MAX_ROWS = 64;
+-constexpr int MAX_THREADS = 256;
++constexpr int MAX_THREADS = (MAX_ROWS / 4) * KL;  // at least four heads per token
+ 
+ __host__ __device__ constexpr int smem_bytes(int rows) {
+   return rows * QS * 4 + ((rows + 3) & ~3) * 4 + KB * KS * 2;
+@@ -137,7 +137,7 @@
+   }
+ }
+ 
+-// One thread: token t, key lane kl (keys kl + 16 j), all H heads of t.
++// One thread: token t, key lane kl (keys kl + KL * j), all H heads of t.
+ template <int H>
+ __host__ __device__ inline void tile(int t, int kl, const float* qs,
+                                      const __half* ks, const float* ws,

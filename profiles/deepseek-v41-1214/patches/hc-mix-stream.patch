@@ -1,0 +1,177 @@
+--- a/vllm/model_executor/kernels/mhc/deepseek_v41_fused.py
++++ b/vllm/model_executor/kernels/mhc/deepseek_v41_fused.py
+@@ -382,8 +382,9 @@
+     norm_eps=1e-20,
+     hc_eps=1e-6,
+     iters=20,
+-):
+-    """In-place expand; returns (inputs_fp16, (pre, post, comb) or None)."""
++    defer_mixes=False,
++):
++    """In-place expand and normalized inputs, with an optional pending mix."""
+     tokens = residual.shape[0]
+     if (
+         residual.shape != (tokens, 4, H)
+@@ -395,6 +396,13 @@
+         raise ValueError("V4.1 fused HC transition requires FP32 [T, 4, 5120]")
+     mix = fn is not None
+     device = residual.device
++    if _MIX_STREAM and defer_mixes and _V3 and mix:
++        stream = _get_hc_mix_stream(device)
++        if stream is not None and 0 < tokens <= 6:
++            return _hc_transition_overlap(
++                residual, y, post, comb, collapse_pre, norm_weight,
++                fn, scale, base, norm_eps, hc_eps, iters, stream,
++            )
+     if _FUSE_TRANSITION and _V3 and 0 < tokens <= _FT_TOKENS:
+         return _hc_transition_fused(
+             residual,
+@@ -992,6 +1000,102 @@
+         enable_fp_fusion=False,
+     )
+     return out, ((pre, post_n, comb_n) if mix else None)
++
++
++@triton.jit
++def _mix_parts_updated(
++    residual, fn, dots, squares, H: tl.constexpr, COLS: tl.constexpr,
++    CHUNKS: tl.constexpr, ROWS: tl.constexpr,
++):
++    t, chunk, grp = tl.program_id(0), tl.program_id(1), tl.program_id(2)
++    col = chunk * COLS + tl.arange(0, COLS)
++    rb = residual + t * 4 * H
++    n0 = tl.load(rb + col)
++    n1 = tl.load(rb + H + col)
++    n2 = tl.load(rb + 2 * H + col)
++    n3 = tl.load(rb + 3 * H + col)
++    if grp == 0:
++        tl.store(
++            squares + t * CHUNKS + chunk,
++            tl.sum(n0 * n0 + n1 * n1 + n2 * n2 + n3 * n3, 0),
++        )
++    for i in tl.static_range(ROWS):
++        r = grp * ROWS + i
++        d = _ft_dot(fn + r * 4 * H, col, n0, n1, n2, n3, H)
++        tl.store(dots + (t * CHUNKS + chunk) * 24 + r, tl.sum(d, 0))
++
++
++@triton.jit
++def _mix_finish_updated(
++    dots, squares, scale, base, pre, post, comb, H: tl.constexpr,
++    CHUNKS: tl.constexpr, NORM_EPS: tl.constexpr, HC_EPS: tl.constexpr,
++    ITERS: tl.constexpr,
++):
++    # The explicit quadrant sums preserve finish3's reduction order.
++    _ft_mix(
++        dots, squares, scale, base, pre, post, comb, tl.program_id(0),
++        H, CHUNKS, NORM_EPS, HC_EPS, ITERS, True,
++    )
++
++
++_MIX_STREAM = os.environ.get("VLLM_V41_HC_MIX_STREAM", "0") == "1"
++_MIX_STREAMS = {}
++
++
++class _PendingHCMix:
++    def __init__(self, values, ready):
++        self.values = values
++        self.ready = ready
++
++
++def resolve_hc_mix(mix):
++    """Join the mix stream before reading the mix or updating its residual."""
++    if isinstance(mix, _PendingHCMix):
++        torch.cuda.current_stream(mix.values[0].device).wait_event(mix.ready)
++        return mix.values
++    return mix
++
++
++def _get_hc_mix_stream(device):
++    stream = _MIX_STREAMS.get(device)
++    if stream is None and not torch.cuda.is_current_stream_capturing():
++        stream = torch.cuda.Stream(device=device)
++        _MIX_STREAMS[device] = stream
++        logger.info("V4.1 decode HC mixes use a separate CUDA stream.")
++    return stream
++
++
++def _hc_transition_overlap(
++    residual, y, post, comb, collapse_pre, norm_weight,
++    fn, scale, base, norm_eps, hc_eps, iters, stream,
++):
++    tokens = residual.shape[0]
++    device = residual.device
++    # The next attention or FFN needs the normalized input first. The mix
++    # path reads the expanded residual after the normalization path writes it.
++    main_transition = _hc_transition_fused if _FUSE_TRANSITION else _hc_transition3
++    out, _ = main_transition(
++        residual, y, post, comb, collapse_pre, norm_weight,
++        None, None, None, norm_eps, hc_eps, iters,
++    )
++    pre = torch.empty(tokens, 4, dtype=torch.float32, device=device)
++    post_next = torch.empty_like(pre)
++    comb_next = torch.empty(tokens, 4, 4, dtype=torch.float32, device=device)
++    stream.wait_stream(torch.cuda.current_stream(device))
++    with torch.cuda.stream(stream):
++        dots = torch.empty(tokens, CHUNKS, 24, dtype=torch.float32, device=device)
++        sq = torch.empty(tokens, CHUNKS, dtype=torch.float32, device=device)
++        _mix_parts_updated[(tokens, CHUNKS, _V3_GROUPS)](
++            residual, fn, dots, sq, H=H, COLS=COLS, CHUNKS=CHUNKS,
++            ROWS=24 // _V3_GROUPS, num_warps=4, enable_fp_fusion=False,
++        )
++        _mix_finish_updated[(tokens,)](
++            dots, sq, scale, base, pre, post_next, comb_next, H=H, CHUNKS=CHUNKS,
++            NORM_EPS=norm_eps, HC_EPS=hc_eps, ITERS=iters, num_warps=4,
++            enable_fp_fusion=False,
++        )
++        ready = stream.record_event()
++    return out, _PendingHCMix((pre, post_next, comb_next), ready)
+ 
+ 
+ # --- VLLM_V41_FUSE_TRANSITION: parts3 + finish3 in one launch -----------------
+--- a/vllm/models/deepseek_v41/model.py
++++ b/vllm/models/deepseek_v41/model.py
+@@ -30,7 +30,10 @@
+     fp32_projection,
+     hc_mixes,
+ )
+-from vllm.model_executor.kernels.mhc.deepseek_v41_fused import hc_transition
++from vllm.model_executor.kernels.mhc.deepseek_v41_fused import (
++    hc_transition,
++    resolve_hc_mix,
++)
+ from vllm.model_executor.kernels.mhc.deepseek_v41_router import route_topk
+ from vllm.model_executor.layers.deepseek_v41_engram import (
+     V41EngramHashState,
+@@ -1152,6 +1155,7 @@
+                 inputs, attn_mix = state
+             table = self.compressed_rope if layer.attn.ratio else self.window_rope
+             y = layer.attn(inputs, positions, table)
++            attn_mix = resolve_hc_mix(attn_mix)
+             if skip is not None and i == skip:
+                 # The last KV source's attention wrote its KV; its FFN and
+                 # the layers after it feed only skipped rows.
+@@ -1167,6 +1171,7 @@
+                 layer.hc_ffn_fn,
+                 layer.hc_ffn_scale,
+                 layer.hc_ffn_base,
++                defer_mixes=True,
+             )
+             if _PRED_STATS:
+                 layer.ffn._v41_index = i
+@@ -1187,6 +1192,7 @@
+             _tmark("ffn(moe+shared)", hidden.shape[0])
+             y = layer.ffn(inputs)
+             _tmark("hc_post", hidden.shape[0])
++            ffn_mix = resolve_hc_mix(ffn_mix)
+             pre = ffn_mix[0]
+             boundary = self._stage_boundary(i)
+             following = layers[i + 1] if i + 1 < end else None
+@@ -1207,6 +1213,7 @@
+                     following.hc_attn_fn,
+                     following.hc_attn_scale,
+                     following.hc_attn_base,
++                    defer_mixes=True,
+                 )
+                 state = (inputs, mix)
+             elif following is not None:

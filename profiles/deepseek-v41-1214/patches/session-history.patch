@@ -1,0 +1,314 @@
+--- /dev/null
++++ b/vllm/models/deepseek_v41/session_history.py
+@@ -0,0 +1,37 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Physical window history and safe rewind bounds for the V4.1 session cache."""
++
++import os
++
++PREFILL_TAIL_ROWS = 256
++WINDOW_ROWS = 128
++# DSpark5 may write through processed + 3 before rejected drafts are discarded.
++MAX_DRAFT_OVERWRITE = 4
++PREFILL_REWIND = PREFILL_TAIL_ROWS - WINDOW_ROWS - MAX_DRAFT_OVERWRITE
++
++WINDOW_RING = int(os.getenv("VLLM_V41_SESSION_HISTORY_ROWS", str(PREFILL_TAIL_ROWS)))
++if not PREFILL_TAIL_ROWS <= WINDOW_RING <= 16384 or WINDOW_RING & (WINDOW_RING - 1):
++    raise ValueError("VLLM_V41_SESSION_HISTORY_ROWS must be a power of two from 256 to 16384")
++
++WIDE_HISTORY = WINDOW_RING > PREFILL_TAIL_ROWS
++SESSION_TRACE = os.getenv("VLLM_V41_SESSION_TRACE") == "1"
++
++
++def next_prefix_floor(inherited_floor: int, processed: int, prompt: int) -> int:
++    """Earliest valid boundary after a request processed with a capped prefill tail."""
++    return max(inherited_floor, min(processed, prompt) - PREFILL_REWIND, 0)
++
++
++def retained_prefix_floor(saved_floor: int, processed: int) -> int:
++    """Account for ring slots overwritten by the most recent decode or drafts."""
++    return max(saved_floor, processed - (WINDOW_RING - WINDOW_ROWS - MAX_DRAFT_OVERWRITE))
++
++
++def paged_history_start(
++    processed: int, prompt: int, window: int, block: int, eagle: bool
++) -> int:
++    """First paged block that can support a private-ring rewind."""
++    boundary = retained_prefix_floor(max(0, prompt - PREFILL_REWIND), processed)
++    # Lookup needs a whole window rounded outward, plus the optional lookahead.
++    need = (window - 2 + block) // block + int(eagle)
++    return max(0, boundary // block - need)
+--- a/vllm/models/deepseek_v41/attention_ops.py
++++ b/vllm/models/deepseek_v41/attention_ops.py
+@@ -9,6 +9,8 @@
+ import vllm.envs as envs
+ from vllm.models.deepseek_v4.common.ops.sparse_prefill_bmm import attend_gathered_keys
+ from vllm.triton_utils import tl, triton
++
++from .session_history import PREFILL_TAIL_ROWS, WINDOW_RING
+ 
+ 
+ @triton.jit
+@@ -365,8 +367,6 @@
+     tl.store(unused + token * (WINDOW + TOPK) + key, ~valid)
+ 
+ 
+-WINDOW_RING = 256  # positions per layer ring; > window + 6 draft rows
+-
+ 
+ @triton.jit
+ def _gather_attention_ring(
+@@ -430,7 +430,9 @@
+     tokens = values.shape[0]
+     if values.shape != (tokens, 512) or ring.shape != (WINDOW_RING, 512):
+         raise ValueError("V4.1 window ring shapes do not match")
+-    first = max(0, tokens - WINDOW_RING)
++    # Large prefill chunks only need to publish their recent tail. Decode
++    # writes every row and can retain more than one preceding assistant reply.
++    first = max(0, tokens - PREFILL_TAIL_ROWS)
+     if tokens > first:
+         _ring_insert[(tokens - first,)](
+             values, positions, valid_tokens, ring, first, RING=WINDOW_RING
+--- a/vllm/models/deepseek_v41/model.py
++++ b/vllm/models/deepseek_v41/model.py
+@@ -85,6 +85,7 @@
+ from .norm import short_rms_norm
+ from .pp_commit import StageCommit
+ from .quant_rope import apply_rope, attention_qdq, rope_table
++from .session_history import WIDE_HISTORY
+ 
+ from vllm.logger import init_logger
+ 
+@@ -1330,8 +1331,8 @@
+         """Rewind per-sequence device state to a same-session prefix hit.
+ 
+         The scheduler only admits hits that continue the last executed
+-        sequence at an even position inside the window rings' reach, so the
+-        rings need no rewind. Later PP stages hold nothing else.
++        sequence at an even position inside retained window history. Earlier
++        positions remain addressable in the rings without copying their rows.
+         """
+         assert cached % 2 == 0
+         shared = getattr(self, "_v41_shared", None)
+@@ -1402,6 +1403,12 @@
+     def __init__(self, *, vllm_config, prefix=""):
+         super().__init__()
+         c = self.config = vllm_config.model_config.hf_text_config
++        if WIDE_HISTORY and (
++            not (_PACKED_KV and _WINDOW_RINGS)
++            or envs.VLLM_V41_SESSION_PREFIX != "1"
++            or int(envs.VLLM_V41_KV_HOT_POSITIONS) < vllm_config.model_config.max_model_len
++        ):
++            raise ValueError("V4.1 wide session history requires a resident packed KV store")
+         p, s = vllm_config.parallel_config, vllm_config.scheduler_config
+         if (
+             not current_platform.is_cuda()
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -28,6 +28,12 @@
+     get_kv_cache_spec_kind,
+     get_kv_cache_spec_sliding_window,
+ )
++from vllm.models.deepseek_v41.session_history import (
++    SESSION_TRACE,
++    WIDE_HISTORY,
++    next_prefix_floor,
++    retained_prefix_floor,
++)
+ from vllm.v1.metrics.stats import PrefixCacheStats
+ from vllm.v1.request import Request
+ 
+@@ -147,6 +153,7 @@
+         partial_prefix_cache: bool = False,
+     ) -> None:
+         self.max_model_len = max_model_len
++        self._v41_saved_floor = 0
+         # When unset, fall back to `max_model_len` so the recycling-aware cap
+         # collapses to the prior (uncapped) admission behavior. The scheduler
+         # always supplies the real value at runtime.
+@@ -235,9 +242,11 @@
+         if last is None or hit % 2:
+             return False
+         tokens, processed = last
+-        if not processed - _V41_RING_REACH <= hit <= processed:
+-            return False
+-        return list(request.all_token_ids)[:hit] == tokens[:hit]
++        floor = (
++            retained_prefix_floor(self._v41_saved_floor, processed)
++            if WIDE_HISTORY else processed - _V41_RING_REACH
++        )
++        return floor <= hit <= processed and request.all_token_ids[:hit] == tokens[:hit]
+ 
+     def _init_partial_prefix_cache(self, hash_block_size: int) -> None:
+         managers = self.coordinator.single_type_managers
+@@ -493,6 +502,8 @@
+         # or calls a pooling model with all pooling).
+         request.shared_prefix_boundary = 0
+         request.partial_prefix_entry = None
++        if WIDE_HISTORY:
++            request.v41_inherited_prefix_floor = 0
+         if not self.enable_caching or request.skip_reading_prefix_cache:
+             return self.empty_kv_cache_blocks, 0
+ 
+@@ -512,29 +523,54 @@
+         # Keep the existing two-value lookup API used by 1Cat connectors. The
+         # synchronous coordinator exposes the junction from this lookup only.
+         request.shared_prefix_boundary = self.coordinator.shared_prefix_boundary
+-        if (
+-            _V41_SESSION_PREFIX
+-            and num_new_computed_tokens
+-            and not self._v41_session_hit(request, num_new_computed_tokens)
+-        ):
+-            request.shared_prefix_boundary = 0
+-            return self.empty_kv_cache_blocks, 0
+-
+         partial = self._partial_prefix_hit(
+             request, num_new_computed_tokens, max_cache_hit_length
+         )
+         if partial is not None:
+             computed_blocks, num_new_computed_tokens = partial
+ 
+-        if self.log_stats:
+-            assert self.prefix_cache_stats is not None
++        if _V41_SESSION_PREFIX and num_new_computed_tokens:
++            if not self._v41_session_hit(request, num_new_computed_tokens):
++                if SESSION_TRACE:
++                    logger.info(
++                        "V4.1 prefix rejected prompt=%d hit=%d prior=%s floor=%d",
++                        request.num_prompt_tokens,
++                        num_new_computed_tokens,
++                        self._v41_last[1] if self._v41_last else None,
++                        self._v41_saved_floor,
++                    )
++                request.shared_prefix_boundary = 0
++                request.partial_prefix_entry = None
++                self._record_prefix_lookup(request, 0)
++                return self.empty_kv_cache_blocks, 0
++            if WIDE_HISTORY:
++                assert self._v41_last is not None
++                processed = self._v41_last[1]
++                request.v41_inherited_prefix_floor = retained_prefix_floor(
++                    self._v41_saved_floor, processed
++                )
++                if num_new_computed_tokens < processed - _V41_RING_REACH:
++                    logger.info_once("V4.1 session cache admitted an extended rewind.")
++
++        self._record_prefix_lookup(request, num_new_computed_tokens)
++        if SESSION_TRACE:
++            logger.info(
++                "V4.1 prefix accepted prompt=%d hit=%d prior=%s floor=%d",
++                request.num_prompt_tokens,
++                num_new_computed_tokens,
++                self._v41_last[1] if self._v41_last else None,
++                self._v41_saved_floor,
++            )
++
++        return self.create_kv_cache_blocks(computed_blocks), num_new_computed_tokens
++
++    def _record_prefix_lookup(self, request: Request, hits: int) -> None:
++        if self.prefix_cache_stats is not None:
+             self.prefix_cache_stats.record(
+                 num_tokens=request.num_tokens,
+-                num_hits=num_new_computed_tokens,
++                num_hits=hits,
+                 preempted=request.num_preemptions > 0,
+             )
+-
+-        return self.create_kv_cache_blocks(computed_blocks), num_new_computed_tokens
+ 
+     def allocate_slots(
+         self,
+@@ -767,10 +803,12 @@
+             request: The request to free the blocks.
+         """
+         if _V41_SESSION_PREFIX:
+-            if _V41_PREFILL_SKIP_ROWS and not v41_prefill_skip.session_record_ok(
+-                request.num_computed_tokens,
+-                request.num_prompt_tokens,
+-                _V41_PREFILL_SKIP_ROWS,
++            if (WIDE_HISTORY and request.num_preemptions) or (
++                _V41_PREFILL_SKIP_ROWS and not v41_prefill_skip.session_record_ok(
++                    request.num_computed_tokens,
++                    request.num_prompt_tokens,
++                    _V41_PREFILL_SKIP_ROWS,
++                )
+             ):
+                 self._v41_last = None
+             else:
+@@ -778,6 +816,12 @@
+                     list(request.all_token_ids),
+                     request.num_computed_tokens,
+                 )
++                if WIDE_HISTORY:
++                    self._v41_saved_floor = next_prefix_floor(
++                        request.v41_inherited_prefix_floor,
++                        request.num_computed_tokens,
++                        request.num_prompt_tokens,
++                    )
+         self.coordinator.free(request.request_id)
+ 
+     def remove_skipped_blocks(
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -5,6 +5,10 @@
+ from collections import defaultdict
+ from collections.abc import Sequence
+ 
++from vllm.models.deepseek_v41.session_history import (
++    WIDE_HISTORY,
++    paged_history_start,
++)
+ from vllm.utils.math_utils import cdiv
+ from vllm.v1.core.block_pool import BlockPool
+ from vllm.v1.core.kv_cache_utils import (
+@@ -830,6 +834,40 @@
+         super().__init__(kv_cache_spec, **kwargs)
+         self.sliding_window = kv_cache_spec.sliding_window
+         self.reuse_window = kv_cache_spec.sliding_window
++        self.v41_session_history = (
++            WIDE_HISTORY and self.enable_caching
++            and isinstance(kv_cache_spec, SlidingWindowMLASpec)
++        )
++
++    def remove_skipped_blocks(
++        self,
++        request_id: str,
++        processed_computed_tokens: int,
++        num_prompt_tokens: int | None = None,
++    ) -> None:
++        if not self.v41_session_history or num_prompt_tokens is None:
++            super().remove_skipped_blocks(
++                request_id, processed_computed_tokens, num_prompt_tokens
++            )
++            return
++
++        # Keep the paged target/draft windows needed by the private ring
++        # eligible for replay. They remain evictable, at normal priority.
++        # The live attention window and scheduler reservation stay unchanged.
++        skipped = self.get_num_skipped_tokens(processed_computed_tokens)
++        if skipped >= self.block_size:
++            first = paged_history_start(
++                processed_computed_tokens,
++                num_prompt_tokens,
++                self.reuse_window,
++                self.block_size,
++                self.use_eagle,
++            )
++            self._remove_blocks_in_range(
++                request_id, 0, skipped // self.block_size,
++                hold=(first, cdiv(processed_computed_tokens, self.block_size)),
++                reuse_first=True,
++            )
+ 
+     @classmethod
+     def _contiguous_blocks_for_hit(
+--- a/vllm/v1/request.py
++++ b/vllm/v1/request.py
+@@ -190,6 +190,7 @@
+         self.is_prefill_chunk = False
+         # Detected cross-request junction to retain for subsequent sparse reuse.
+         self.shared_prefix_boundary = 0
++        self.v41_inherited_prefix_floor = 0
+ 
+         # The number of NaNs in logits. A value greater than 0
+         # indicates that the output is corrupted

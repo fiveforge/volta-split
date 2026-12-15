@@ -1,0 +1,204 @@
+--- a/benchmarks/deepseek_v41/v41k/v41k.cu
++++ b/benchmarks/deepseek_v41/v41k/v41k.cu
+@@ -2799,7 +2799,8 @@
+         k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+     cudaFuncAttributes attr;
+     C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, k));
+-    const int need = int(attr.sharedSizeBytes) + smem + 1024;
++    const int per_cta = int(attr.sharedSizeBytes) + smem + 1024;
++    const int need = 2 * per_cta <= 96 * 1024 ? 2 * per_cta : per_cta;
+     int kb = 96;
+     for (int c : {8, 16, 32, 64, 96})
+       if (c * 1024 >= need) {
+@@ -2811,7 +2812,7 @@
+     set = true;
+   }
+   v41k_diet::down_rows_diet<T, M, SA>
+-      <<<rows_local / v41k_fast::kDnRows, 32 * v41k_fast::kDnWarps, smem,
++      <<<rows_local / v41k_diet::kDietDnRows, 32 * v41k_diet::kDietDnWarps, smem,
+          stream>>>(out, gathered, down, row_stride, rows_local, row_base,
+                    fbook, classes, plan);
+ }
+--- a/benchmarks/deepseek_v41/v41k/v41k_diet.cuh
++++ b/benchmarks/deepseek_v41/v41k/v41k_diet.cuh
+@@ -95,21 +95,18 @@
+ template <bool OneM>
+ V41KF_HD float dot(const uint32_t (&w)[8], const int (&q)[8], float d,
+                    float xd, int m0, int m1, float acc) {
+-  int S;
+-  if constexpr (OneM) {
+-    int s = 0;
+-#pragma unroll
+-    for (int i = 0; i < 8; ++i) s = v41k_fast::dp4a(w[i], q[i], s);
+-    S = s * m0;
+-    (void)m1;
+-  } else {
+-    int s0 = 0, s1 = 0;
+-#pragma unroll
+-    for (int i = 0; i < 4; ++i) s0 = v41k_fast::dp4a(w[i], q[i], s0);
+-#pragma unroll
+-    for (int i = 4; i < 8; ++i) s1 = v41k_fast::dp4a(w[i], q[i], s1);
+-    S = s0 * m0 + s1 * m1;
+-  }
++  // Four integer partials expose independent DP4A chains. The largest
++  // possible group sum (32 int8 products times an IQ multiplier) fits int32.
++  int p0 = 0, p1 = 0, p2 = 0, p3 = 0;
++#pragma unroll
++  for (int i = 0; i < 2; ++i) {
++    p0 = v41k_fast::dp4a(w[i], q[i], p0);
++    p1 = v41k_fast::dp4a(w[i + 2], q[i + 2], p1);
++    p2 = v41k_fast::dp4a(w[i + 4], q[i + 4], p2);
++    p3 = v41k_fast::dp4a(w[i + 6], q[i + 6], p3);
++  }
++  const int S = OneM ? (p0 + p1 + p2 + p3) * m0
++                     : (p0 + p1) * m0 + (p2 + p3) * m1;
+ #if defined(__CUDA_ARCH__)
+   return __fmaf_rn(__fmul_rn(__fmul_rn(d, xd), __int2float_rn(S)), 0.125f,
+                    acc);
+@@ -493,13 +490,17 @@
+ // Only instantiated where it fits (dn_sa_fits).
+ //
+ // The host requires down to be smaller than 2 GB (32-bit row offsets).
++// Eight-row output tiles distribute the same per-row work across two
++// independent CTAs per SM. Keep the original four-row warp mapping.
++constexpr int kDietDnRows = 8, kDietDnWarps = 8;
++constexpr int kDietDnSlabs = kDietDnRows / 4;
+ template <int Type, int M, bool SA>
+ struct DnDiet {
+   static constexpr int ROUTES = 6 * M;
+   static constexpr int RS = (ROUTES * 648 + 255) / 256 * 256;
+   static constexpr int QB = ROUTES * 576;
+   static constexpr int kBookBytes = v41k_fast::FastBook<Type>::kSmemWords * 4;
+-  static constexpr int kAccBytes = v41k_fast::kDnWarps * 5 * 32 * 4;
++  static constexpr int kAccBytes = kDietDnWarps * 5 * 32 * 4;
+   static constexpr int kActBytes = SA ? 3 * RS + ROUTES * 648 : 0;
+   static constexpr int kSmem = kBookBytes + kAccBytes + kActBytes;
+ };
+@@ -612,11 +613,11 @@
+   }
+ };
+ 
+-// Same contract and launch shape as v41k_fast::down_rows_fast<Type, M>
+-// (grid rows_local / 16, 512 threads), plus DnDiet<Type, M, SA>::kSmem bytes
+-// of dynamic shared memory.
++// Same output contract as v41k_fast::down_rows_fast<Type, M>, with eight
++// rows and eight warps per CTA, plus DnDiet<Type, M, SA>::kSmem bytes of
++// dynamic shared memory.
+ template <int Type, int M, bool SA>
+-__global__ void __launch_bounds__(32 * v41k_fast::kDnWarps, 1)
++__global__ void __launch_bounds__(32 * kDietDnWarps, 1)
+     down_rows_diet(half* __restrict__ out,
+                    const uint8_t* __restrict__ gathered,
+                    const uint8_t* __restrict__ down, int row_stride,
+@@ -637,24 +638,25 @@
+   float* const s_p = reinterpret_cast<float*>(dsm + D::kBookBytes);
+   uint8_t* const s_act = dsm + D::kBookBytes + D::kAccBytes;
+   __shared__ int s_e[36], s_cnt[36], s_route[36][6], s_key[36], s_nu, s_next;
+-  __shared__ half s_v[36][kDnRows];
++  __shared__ half s_v[36][kDietDnRows];
+   const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+   const int r4 = lane >> 3, sub = lane & 7;
+-  const int row0 = blockIdx.x * kDnRows;
++  const int row0 = blockIdx.x * kDietDnRows;
+ 
+   if (t < 36) {
+     s_e[t] = __ldg(plan + 1 + t);
+     s_cnt[t] = __ldg(plan + 37 + t);
+     s_key[t] = -1;
+-  } else if (t >= 64 && t < 64 + 216) {
+-    s_route[(t - 64) / 6][(t - 64) % 6] = __ldg(plan + 73 + (t - 64));
+-  } else if (t == 40) {
++  }
++  if (t < 216)
++    s_route[t / 6][t % 6] = __ldg(plan + 73 + t);
++  if (t == 40) {
+     s_nu = __ldg(plan);
+-    s_next = kDnWarps;
++    s_next = kDietDnWarps;
+   }
+   // byte offset of the lane's row of unit un (expert e) in down
+   auto rowoff = [&](int un, int e) {
+-    return uint32_t(e * rows_local + row0 + (un & 3) * 4 + r4) *
++    return uint32_t(e * rows_local + row0 + (un % kDietDnSlabs) * 4 + r4) *
+            uint32_t(row_stride);
+   };
+   uint32_t one = 1, lg = uint32_t(lane) * 4, ls = uint32_t(lane & 15) * 4;
+@@ -670,12 +672,12 @@
+                   sub >= 4};
+   // L2 prefetch offset in a row: 128 sub, clamped to the row's last byte
+   const uint32_t pf_off = 128 * sub < 9 * BB - 1 ? 128 * sub : 9 * BB - 1;
+-  const int units = 4 * __ldg(plan);
++  const int units = kDietDnSlabs * __ldg(plan);
+   int u = warp;
+   uint32_t ro = 0;
+   Slot sl[3];
+   if (u < units) {  // first unit's blocks 0..2 in flight while the table fills
+-    const int q0 = u >> 2;
++    const int q0 = u / kDietDnSlabs;
+     if constexpr (!SA) {
+       const int c0 = __ldg(plan + 37 + q0);
+ #pragma unroll
+@@ -694,12 +696,12 @@
+     constexpr int n16 = D::kActBytes / 16;
+     const int4* src = reinterpret_cast<const int4*>(gathered);
+     int4* dst = reinterpret_cast<int4*>(s_act);
+-    for (int i = t; i < n16; i += 32 * kDnWarps) dst[i] = __ldg(src + i);
+-  }
+-  fill_book<Type>(book, fbook, t, 32 * kDnWarps);
++    for (int i = t; i < n16; i += 32 * kDietDnWarps) dst[i] = __ldg(src + i);
++  }
++  fill_book<Type>(book, fbook, t, 32 * kDietDnWarps);
+   __syncthreads();
+   const int nu = s_nu;
+-  if (warp == kDnWarps - 1) {
++  if (warp == kDietDnWarps - 1) {
+     for (int i = lane; i < 216; i += 32) {
+       const int q = i / 6, c = i % 6;
+       if (q < nu && c < s_cnt[q])
+@@ -717,7 +719,7 @@
+     const bool more = nxt < units;
+     uint32_t nro = ro;
+     if (more) {
+-      const int qn = nxt >> 2;
++      const int qn = nxt / kDietDnSlabs;
+       if constexpr (!SA) {
+         const int cn = s_cnt[qn];
+ #pragma unroll
+@@ -731,7 +733,7 @@
+       // (clamped to the row's last byte) cover every line of the row
+       prefetch_l2(down + nro + pf_off);
+     }
+-    const int q = u >> 2, slab = u & 3, cnt = s_cnt[q];
++    const int q = u / kDietDnSlabs, slab = u % kDietDnSlabs, cnt = s_cnt[q];
+     const int rt0 = s_route[q][0];
+     const uint8_t* const pq0 = gq + rt0 * (LG * 32);
+     const float* const pd0 = gd + rt0 * LG;
+@@ -756,7 +758,7 @@
+         int m0, m1;
+         sl[s].decode(book, ln, w, d, m0, m1);
+         if (reload) sl[s].load(ln, lo + BB * s);
+-        p0 = fast_dot(w, qv, d, xd, m0, m1, p0);
++        p0 = dot<Type == 16>(w, qv, d, xd, m0, m1, p0);
+         if (cnt > 1) {
+           int qc[8];
+           float xc;
+@@ -771,7 +773,7 @@
+               dn_act<SA>(gq + r * (LG * 32) + qo, gd + r * LG + dof, qn, xn);
+             }
+             float* const pc = myp + 32 * (c - 1);
+-            *pc = fast_dot(w, qc, d, xc, m0, m1, *pc);
++            *pc = dot<Type == 16>(w, qc, d, xc, m0, m1, *pc);
+ #pragma unroll
+             for (int k = 0; k < 8; ++k) qc[k] = qn[k];
+             xc = xn;
+@@ -792,8 +794,8 @@
+     u = nxt;
+   }
+   __syncthreads();
+-  if (t < kDnRows * M) {  // the old epilogue, verbatim
+-    const int k = t / kDnRows, rl = t % kDnRows;
++  if (t < kDietDnRows * M) {  // the old epilogue, verbatim
++    const int k = t / kDietDnRows, rl = t % kDietDnRows;
+     int key[TOP_K];
+ #pragma unroll
+     for (int i = 0; i < TOP_K; ++i) key[i] = s_key[k * TOP_K + i];

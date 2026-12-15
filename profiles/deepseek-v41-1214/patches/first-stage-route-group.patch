@@ -1,0 +1,13 @@
+--- a/vllm/model_executor/layers/quantization/gguf_shared_storage.py
++++ b/vllm/model_executor/layers/quantization/gguf_shared_storage.py
+@@ -199,6 +199,10 @@
+         self.prefill_tokens = int(
+             envs.VLLM_V41_PREFILL_GROUP or config.expert_cache_prefill_tokens
+         )
++        if self.layers == list(range(14)):
++            # Batch both halves of the 8188-token prefill on the first quad.
++            # The second quad already carries the majority of the weights.
++            self.prefill_tokens = 8192
+         self.banks = {}
+         specs = []
+         for _, layer, method, kinds in layers:

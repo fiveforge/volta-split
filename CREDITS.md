@@ -52,3 +52,9 @@ or misdescribed anyone's contribution, please open an issue and we will correct 
   `scripts/quantize/p4_kld.py` fidelity method and its 199-conversation general panel, which our KL divergence
   measure against the original model follows ([docs/quality.md](docs/quality.md#kl-divergence-against-the-original-model-served-path)).
 - **NVIDIA**: compute-sanitizer (memcheck, racecheck, synccheck), run on every kernel change before its A/B.
+
+## FiveForge 1214 profile
+
+- [FiveForge 1Cat-vLLM](https://github.com/fiveforge/1Cat-vLLM) provides the base chat adapter.
+- [DeepSeek](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) provides the 1214 model, official encoding, and draft weights.
+- [Atomic Chat](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) provides the 1214 GGUF quantization based on ISTA-DASLab's layout.

@@ -15,3 +15,7 @@ Third-party material in this tree:
 No model weights, wheels, compiled libraries or prompt corpora are distributed here. DeepSeek supplies the model, the
 DSpark drafter and the Engram design (MIT); ISTA-DASLab the GSQ-RCO GGUF quantization. See CREDITS.md for every project
 this work builds on.
+
+The FiveForge 1214 profile contains Apache-2.0 engine patches and chat adapter
+code based on FiveForge's 1Cat-vLLM fork. The scripts use DeepSeek's official
+MIT-licensed 1214 encoding and Atomic Chat's GGUF weights as external inputs.

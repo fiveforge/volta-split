@@ -1,5 +1,7 @@
 # Volta sPLIt: DeepSeek-V4.1-Flash-1017 on eight V100-SXM2 32 GB cards, ISTA-DASLab's 2-bit GGUF with every routed expert on the cards, two pipeline stages of four (PP2 x TP4)
 
+**FiveForge deployment:** [DeepSeek V4.1 Flash 1214 · 512K on eight V100s](profiles/deepseek-v41-1214/README.md).
+
 Built by **Nick Mermiges, Esq.**, founder of [PLI Labs](https://proprietarylegal.ai/labs.html) · [proprietarylegal.ai](https://proprietarylegal.ai)
 
 [![code and JSON: ~200 tok/s](https://img.shields.io/badge/code%20and%20JSON-~200%20tok%2Fs-2EA043?style=for-the-badge)](#speed)

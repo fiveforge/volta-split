@@ -1,0 +1,149 @@
+--- a/vllm/models/deepseek_v41/index_topk.py
++++ b/vllm/models/deepseek_v41/index_topk.py
+@@ -6,6 +6,7 @@
+ 
+ import torch
+ 
++from vllm.forward_context import get_forward_context, is_forward_context_available
+ from vllm.triton_utils import tl, triton
+ 
+ 
+@@ -94,6 +95,31 @@
+         K=k,
+         BLOCK=1024,
+         num_warps=8,
++    )
++    return out
++
++
++@triton.jit
++def _all_index_positions(out, positions, valid, width, RATIO: tl.constexpr, K: tl.constexpr):
++    row = tl.program_id(0)
++    pos = tl.load(positions + row).to(tl.int32)
++    n = tl.minimum((pos + 1) // RATIO, width)
++    n = tl.where(tl.load(valid + row) != 0, n, 0)
++    col = tl.arange(0, K)
++    tl.store(out + row * K + col, tl.where(col < n, col, -1))
++
++
++def short_graph_index_positions(positions, valid, width, ratio, top_k=512):
++    """Return all live positions when the captured context fits the budget."""
++    if not is_forward_context_available():
++        return None
++    descriptor = get_forward_context().batch_descriptor
++    bucket = descriptor.attention_context_bucket if descriptor is not None else None
++    if bucket is None or not 0 < bucket <= ratio * top_k:
++        return None
++    out = torch.empty((positions.numel(), top_k), dtype=torch.int32, device=positions.device)
++    _all_index_positions[(positions.numel(),)](
++        out, positions, valid, width, RATIO=ratio, K=top_k, num_warps=4,
+     )
+     return out
+ 
+--- a/vllm/models/deepseek_v41/model.py
++++ b/vllm/models/deepseek_v41/model.py
+@@ -78,6 +78,7 @@
+ from .cache import V41LatentCache
+ from .contract import pp_split_problem, validate_runtime_geometry
+ from .expert_topp import active_rule, route_hook
++from .index_topk import short_graph_index_positions
+ from .norm import short_rms_norm
+ from .pp_commit import StageCommit
+ from .quant_rope import apply_rope, attention_qdq, rope_table
+@@ -88,6 +89,7 @@
+ 
+ _HC_FUSED = envs.VLLM_V41_HC_FUSED == "1"
+ _ROUTER_FUSED = envs.VLLM_V41_ROUTER_FUSED == "1"
++_SHORT_INDEX_GRAPH = os.environ.get("VLLM_V41_SHORT_INDEX_GRAPH", "0") == "1"
+ 
+ 
+ class V41Norm(nn.Module):
+@@ -342,6 +344,13 @@
+         store=None,
+         source=None,
+     ):
++        if _SHORT_INDEX_GRAPH and store is not None and 0 < x.shape[0] <= 6:
++            selected = short_graph_index_positions(
++                positions, valid_tokens, store.index[source].shape[0], ratio
++            )
++            if selected is not None:
++                logger.info_once("V4.1 short index graph selector captured.", scope="process")
++                return selected
+         query = self.wq_b(qr).view(x.shape[0], self.heads, 128)
+         query = attention_qdq(apply_rope(query, positions, table), fp4=True, group=32)
+         weights = self.weights_proj(x) * (1.0 / 64.0)
+--- a/vllm/v1/worker/gpu/cudagraph_utils.py
++++ b/vllm/v1/worker/gpu/cudagraph_utils.py
+@@ -40,6 +40,7 @@
+ from vllm.v1.worker.utils import AttentionGroup
+ 
+ logger = init_logger(__name__)
++_V41_SHORT_INDEX_GRAPH = os.environ.get("VLLM_V41_SHORT_INDEX_GRAPH", "0") == "1"
+ 
+ 
+ def _supports_sm70_long_batch_graphs(vllm_config: VllmConfig) -> bool:
+@@ -633,17 +634,32 @@
+ 
+         compressed_buckets = resolve_graph_plan(vllm_config).compressed_buckets
+         if compressed_buckets:
++            # MRV2's V4.1 single-request path uses exact graph sizes and sets
++            # decode_query_len to 1. DSpark5 still verifies up to six rows.
++            exact_v41_sizes = (
++                _V41_SHORT_INDEX_GRAPH
++                and self.decode_query_len == 1
++                and self.max_num_reqs == 1
++                and self.cudagraph_mode == CUDAGraphMode.FULL
++                and vllm_config.model_config.hf_text_config.model_type == "deepseek_v41_text"
++            )
+             descs = self._capture_descs.get(CUDAGraphMode.FULL, [])
+             for desc in list(descs):
+                 # One request with one decode (or verification) block.
+                 if (
+                     desc.attention_context_bucket is None
+                     and desc.num_reqs == 1
+-                    and desc.num_tokens == self.decode_query_len
++                    and (
++                        desc.num_tokens == self.decode_query_len
++                        or (exact_v41_sizes and 1 <= desc.num_tokens <= 6)
++                    )
+                 ):
+                     variants = tuple(
+                         replace(desc, attention_context_bucket=bucket)
+                         for bucket in compressed_buckets
++                        if not exact_v41_sizes
++                        or desc.num_tokens == 6
++                        or bucket == compressed_buckets[-1]
+                     )
+                     self._compressed_context_graphs[desc] = variants
+                     descs.extend(variants)
+@@ -667,12 +683,29 @@
+         if variants:
+             # The smallest captured bucket that covers the live context.
+             if cpu_upper_bounds.device.type == "cpu" and cpu_upper_bounds.numel():
+-                upper = int(cpu_upper_bounds.max())
++                upper = int(
++                    cpu_upper_bounds.item()
++                    if cpu_upper_bounds.numel() == 1
++                    else cpu_upper_bounds.max().item()
++                )
+                 for bucket_desc in variants:
+                     bucket = bucket_desc.attention_context_bucket
+                     assert bucket is not None
+                     if 0 < upper <= bucket and bucket_desc in self.graphs:
++                        if _V41_SHORT_INDEX_GRAPH and bucket <= 512:
++                            logger.info_once(
++                                "V4.1 short index graph replay selected (%d-token bound, rows=%d).",
++                                bucket,
++                                desc.num_tokens,
++                                scope="process",
++                            )
+                         return bucket_desc
++                if _V41_SHORT_INDEX_GRAPH and upper > 512:
++                    logger.info_once(
++                        "V4.1 full index graph replay selected (context exceeds 512, rows=%d).",
++                        desc.num_tokens,
++                        scope="process",
++                    )
+             return desc
+         short = self._qsa_short_graphs.get(desc)
+         if (
